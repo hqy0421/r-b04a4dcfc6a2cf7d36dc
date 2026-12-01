@@ -44,7 +44,7 @@ func TestFanoutKeepsSameRecordWithIndependentSequences(t *testing.T) {
 	}
 }
 
-func TestGapBlocksNewerContractUntilMissingSequenceArrives(t *testing.T) {
+func TestGapBuffersLaterRecordAndKeepsOtherSourcesMoving(t *testing.T) {
 	ctx := context.Background()
 	producer := openStore(t, "producer")
 	consumer := openStore(t, "consumer")
@@ -64,32 +64,94 @@ func TestGapBlocksNewerContractUntilMissingSequenceArrives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Sequence 2 arrives before sequence 1. It is buffered for retry, the
+	// watermark stays behind, and no projection happens yet.
 	result, err := consumer.Receive(ctx, "producer", second)
-	if !errors.Is(err, store.ErrSequenceGap) {
-		t.Fatalf("expected sequence gap, got result=%+v err=%v", result, err)
+	if err != nil {
+		t.Fatalf("buffered record should not fail receive: %+v err=%v", result, err)
 	}
-	if result.BlockedAt != 1 || result.AckSequence != 0 {
-		t.Fatalf("wrong gap result: %+v", result)
+	if result.Accepted != 1 || result.AckSequence != 0 || result.BlockedAt != 1 {
+		t.Fatalf("unexpected buffered result: %+v", result)
 	}
-	if _, err := consumer.Receive(ctx, "producer", append(first, second...)); err != nil {
+	if _, err := consumer.Import(ctx, store.ServiceKey{Namespace: "default", Name: "orders"}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("record past a gap was projected anyway: %v", err)
+	}
+	// A different digest for the buffered sequence is still corruption.
+	corrupt := second[0]
+	corrupt.Record.Ports = []store.PortContract{{Name: "http", Protocol: "http", Port: 80, TargetPort: 19092}}
+	corrupt.Record.Digest, _ = corrupt.Record.CalculateDigest()
+	if _, err := consumer.Receive(ctx, "producer", []store.Envelope{corrupt}); !errors.Is(err, store.ErrDigestMismatch) {
+		t.Fatalf("buffered digest rewrite was accepted: %v", err)
+	}
+	// An independent source keeps advancing while this one is blocked.
+	other := store.ExportRecord{ID: "other:orders:1", SourceCluster: "other", ServiceUID: "orders-other",
+		Namespace: "default", Name: "orders", Epoch: 1, Generation: 1,
+		Ports:     []store.PortContract{{Name: "http", Protocol: "http", Port: 80, TargetPort: 19091}},
+		Endpoints: []store.Endpoint{{UID: "orders-other-1", ServiceUID: "orders-other", Host: "fixture", InstanceGeneration: 1}}}
+	other.Digest, _ = other.CalculateDigest()
+	if _, err := consumer.Receive(ctx, "other", []store.Envelope{{PeerID: "other", Sequence: 1, Record: other}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := consumer.ApplyInbox(ctx, "other", 1); err != nil {
+		t.Fatalf("independent source could not project: %v", err)
+	}
+	imported, err := consumer.Import(ctx, store.ServiceKey{Namespace: "default", Name: "orders"})
+	if err != nil {
+		t.Fatalf("independent source did not project: %v", err)
+	}
+	if len(imported.Sources) != 1 || imported.Sources[0] != "other" {
+		t.Fatalf("blocked source influenced the decision: %+v", imported.Sources)
+	}
+	// Projecting sequence 2 out of order is refused.
+	if _, _, err := consumer.ApplyInbox(ctx, "producer", 2); !errors.Is(err, store.ErrSequenceGap) {
+		t.Fatalf("out-of-order projection was allowed: %v", err)
+	}
+	// Filling the gap unblocks the buffered record, which then projects in order.
+	if _, err := consumer.Receive(ctx, "producer", first); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := consumer.ApplyInbox(ctx, "producer", 1); err != nil {
 		t.Fatal(err)
 	}
-	_, _, ack, err := consumer.PeerWatermarks(ctx, "producer")
-	if err != nil || ack != 1 {
-		t.Fatalf("ack after first apply: ack=%d err=%v", ack, err)
-	}
 	if _, _, err := consumer.ApplyInbox(ctx, "producer", 2); err != nil {
 		t.Fatal(err)
 	}
-	imported, err := consumer.Import(ctx, store.ServiceKey{Namespace: "default", Name: "orders"})
+	imported, err = consumer.Import(ctx, store.ServiceKey{Namespace: "default", Name: "orders"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if imported.Ports[0].TargetPort != 19091 {
 		t.Fatalf("late old contract overwrote new contract: %+v", imported.Ports)
+	}
+	_, _, ack, err := consumer.PeerWatermarks(ctx, "producer")
+	if err != nil || ack != 2 {
+		t.Fatalf("ack after gap fill: ack=%d err=%v", ack, err)
+	}
+}
+
+func TestRejectedRecordNeedsReceiptBeforeAckMoves(t *testing.T) {
+	ctx := context.Background()
+	consumer := openStore(t, "consumer")
+	record := store.ExportRecord{ID: "east:orders:1", SourceCluster: "east", ServiceUID: "orders-east", Namespace: "default",
+		Name: "orders", Epoch: 1, Generation: 1, Ports: []store.PortContract{{Name: "http", Protocol: "http", Port: 80, TargetPort: 18081}},
+		Endpoints: []store.Endpoint{{UID: "orders-east-1", ServiceUID: "orders-east", Host: "fixture", InstanceGeneration: 1}}}
+	record.Digest, _ = record.CalculateDigest()
+	if _, err := consumer.Receive(ctx, "east", []store.Envelope{{PeerID: "consumer", Sequence: 1, Record: record}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := consumer.MarkInboxRejected(ctx, "east", 1, "operator rejected conflict"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, ack, err := consumer.PeerWatermarks(ctx, "east")
+	if err != nil || ack != 1 {
+		t.Fatalf("rejection with receipt did not advance ack: ack=%d err=%v", ack, err)
+	}
+	receipts, err := consumer.Receipts(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(receipts) != 1 || receipts[0].Kind != "rejected" || receipts[0].Sequence != 1 {
+		t.Fatalf("missing rejection receipt: %+v", receipts)
 	}
 }
 

@@ -264,13 +264,18 @@ type Envelope struct {
 	QueuedAt time.Time    `json:"queued_at"`
 }
 
+// ReceiveResult describes how a receive batch changed one source's inbox.
+// Accepted counts records newly persisted, including records that arrived
+// after a gap: those are buffered for retry but do not move AckSequence and
+// never take part in reconciliation until every earlier sequence is resolved.
 type ReceiveResult struct {
-	SourceCluster string `json:"source_cluster"`
-	Accepted      int    `json:"accepted"`
-	Duplicate     int    `json:"duplicate"`
-	AckSequence   int64  `json:"ack_sequence"`
-	BlockedAt     int64  `json:"blocked_at,omitempty"`
-	Error         string `json:"error,omitempty"`
+	SourceCluster   string `json:"source_cluster"`
+	Accepted        int    `json:"accepted"`
+	Duplicate       int    `json:"duplicate"`
+	AckSequence     int64  `json:"ack_sequence"`
+	HighestSequence int64  `json:"highest_sequence,omitempty"`
+	BlockedAt       int64  `json:"blocked_at,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 type SourceExport struct {

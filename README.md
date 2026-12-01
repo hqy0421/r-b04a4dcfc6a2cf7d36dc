@@ -54,7 +54,7 @@ curl -fsS -X POST -H 'Content-Type: application/json' \
   http://127.0.0.1:18080/v1/exports/catalog-uid
 ```
 
-`POST /v1/exchange/sync/{peer}` sends pending records. The receiver normally reconciles the new inbox rows immediately. Repeating the call resends only unacknowledged records, and a duplicate sequence must carry the original digest.
+`POST /v1/exchange/sync/{peer}` sends pending records. The receiver normally reconciles the new inbox rows immediately. Repeating the call resends only unacknowledged records, and a duplicate sequence must carry the original digest. A record that arrives before its predecessor is accepted into the durable inbox but buffered: it neither projects nor acknowledges until the missing sequence arrives, while other sources keep advancing. Filling the gap projects the buffered records in order.
 
 ### Change a port contract or withdraw
 
@@ -96,7 +96,7 @@ go vet ./...
 docker build -t servicefederator:local .
 ```
 
-The native tests cover independent fanout streams, sequence gaps, projection acknowledgement boundaries, shared endpoint withdrawal, generation-bound probes, cluster identity and the real v1 migration. `/v1/audit` cross-checks watermarks, imports, source references, decision heads, record digests, live probe ownership and duplicate receipts from one read transaction.
+The native tests cover independent fanout streams, per-source out-of-order buffering and ordered projection, rejection receipts, projection acknowledgement boundaries, shared endpoint withdrawal, generation-bound probes, cluster identity and the real v1 migration. `/v1/audit` cross-checks watermarks, imports, source references, decision heads, record digests, live probe ownership and duplicate receipts from one read transaction.
 
 ## Directory map
 

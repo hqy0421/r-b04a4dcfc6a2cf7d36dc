@@ -42,6 +42,16 @@ func (s *Store) ApplyInbox(ctx context.Context, sourceCluster string, sequence i
 	if status != "received" {
 		return Decision{}, nil, fmt.Errorf("inbox row is %s", status)
 	}
+	// Projection is strictly ordered per source: a buffered record beyond a gap
+	// must wait until every earlier sequence has been resolved, otherwise an
+	// older contract could be projected after a newer one.
+	ack, err := inboundAckTx(ctx, tx, sourceCluster)
+	if err != nil {
+		return Decision{}, nil, err
+	}
+	if sequence != ack+1 {
+		return Decision{}, nil, fmt.Errorf("%w: expected sequence %d before %d", ErrSequenceGap, ack+1, sequence)
+	}
 	var record ExportRecord
 	if err := unmarshalJSON(recordJSON, &record); err != nil {
 		return Decision{}, nil, err

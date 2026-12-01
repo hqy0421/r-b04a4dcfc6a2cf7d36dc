@@ -8,7 +8,7 @@ A display key such as `default/catalog` selects competing exports; it is not an 
 
 The producer writes the same serialized export record into one outbox per peer. Sequences are allocated independently because one consumer can be partitioned while another remains current. The consumer first persists an inbox row. Its contiguous acknowledgement stays unchanged until the row has updated the remote export view, created a decision revision, replaced the import and endpoint references, written a receipt and changed the inbox status within one SQLite transaction.
 
-This order makes a receive-only success safe to retry. A producer that loses the HTTP response sends the same sequence and digest again. A different digest for an existing sequence is corruption and stops the stream. A sequence gap also stops the source, preventing an old contract from arriving after and overwriting a newer contract.
+A record that arrives after a missing sequence is still persisted, but it is buffered: it stays invisible to reconciliation, the contiguous acknowledgement cannot move past the hole, and the producer keeps resending until the gap closes. Once the missing sequence arrives, every buffered record projects in order. Each source is independent, so a blocked source does not stop another source from acknowledging and projecting. A replayed sequence is only accepted when it carries the digest already persisted. A duplicate applied row is idempotent; a duplicate rejected row is only crossed once a rejection receipt exists, so the watermark never passes an unprojected record or a rejection without a receipt.
 
 ## Multi-source decisions
 

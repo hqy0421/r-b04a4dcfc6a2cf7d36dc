@@ -121,6 +121,15 @@ func checkInboxWatermarks(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
 		if unresolved > 0 {
 			findings = append(findings, Finding{Code: "INBOX_ACK_SKIPPED_PENDING", Severity: SeverityError, Object: source, Detail: fmt.Sprintf("%d pending rows are at or below ack %d", unresolved, ack)})
 		}
+		var rejected int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox i WHERE i.source_cluster=? AND i.sequence<=? AND i.status='rejected'
+			AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.source_cluster=i.source_cluster AND r.sequence=i.sequence AND r.kind='rejected')`,
+			source, ack).Scan(&rejected); err != nil {
+			return nil, err
+		}
+		if rejected > 0 {
+			findings = append(findings, Finding{Code: "INBOX_ACK_SKIPPED_REJECTION", Severity: SeverityError, Object: source, Detail: fmt.Sprintf("%d rejected rows at or below ack %d have no rejection receipt", rejected, ack)})
+		}
 	}
 	return findings, rows.Err()
 }
